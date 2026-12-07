@@ -31,7 +31,7 @@ def simulate_flow(
     print(f"  Inquiry: '{question}'")
     print("=" * 70)
 
-    # 1. Trigger Application via n8n HTTP Request
+    # 1. Trigger Application (routes through live n8n webhook when n8n is online)
     trigger_payload = {
         "question": question,
         "student_name": student_name,
@@ -39,12 +39,13 @@ def simulate_flow(
         "student_email": student_email
     }
     
-    resp = requests.post(f"{API_URL}/api/n8n/trigger", json=trigger_payload)
+    resp = requests.post(f"{API_URL}/api/enquiries/submit", json=trigger_payload, timeout=30)
     if resp.status_code != 200:
         print(f"❌ Failed to trigger application: {resp.text}")
         return False
 
-    data = resp.json()["state"]
+    data = resp.json()
+    n8n_triggered = data.get("n8n_triggered", False)
     query_id = data["query_id"]
     category = data["category"]
     status = data["workflow_status"]
@@ -52,7 +53,8 @@ def simulate_flow(
     has_conflict = data["has_conflict"]
     missing_evidence = data["missing_evidence"]
 
-    print(f"\n✔ [n8n Step 2 - App Triggered] Query ID: {query_id}")
+    mode_label = "Live n8n Webhook" if n8n_triggered else "Direct Backend Fallback"
+    print(f"\n✔ [n8n Step 2 - App Triggered ({mode_label})] Query ID: {query_id}")
     print(f"  Category: {category}")
     print(f"  Initial Workflow Status: {status}")
     print(f"  Conflicting Circulars Detected: {has_conflict}")
@@ -64,14 +66,15 @@ def simulate_flow(
         for circ in data.get("conflicting_circulars", []):
             print(f"    • {circ}")
 
-    # 2. Log initial outcome
-    log_payload = {
-        "event": "ENQUIRY_EVALUATED",
-        "query_id": query_id,
-        "status": status,
-        "requires_staff_approval": needs_approval
-    }
-    requests.post(f"{API_URL}/api/n8n/log", json=log_payload)
+    # 2. Log initial outcome (when running without live n8n node logging)
+    if not n8n_triggered:
+        log_payload = {
+            "event": "ENQUIRY_EVALUATED",
+            "query_id": query_id,
+            "status": status,
+            "requires_staff_approval": needs_approval
+        }
+        requests.post(f"{API_URL}/api/n8n/log", json=log_payload)
     print(f"\n✔ [n8n Step 3 - Outcome Logged] Outcome written to audit ledger.")
 
     # 3. Handle Staff Approval if required
@@ -119,14 +122,17 @@ def simulate_flow(
         print(f"❌ [DELIVERY FAILED]: Email was not found in physical inbox: {proof}")
         return False
 
-    # 5. Log final delivery proof
-    final_log = {
-        "event": "EMAIL_DELIVERY_CONFIRMED",
-        "query_id": query_id,
-        "message_id": proof.get("message_id"),
-        "sha256": proof.get("sha256_hash")
-    }
-    requests.post(f"{API_URL}/api/n8n/log", json=final_log)
+    # 5. Log final delivery proof (when running without live n8n node logging)
+    if not n8n_triggered:
+        final_log = {
+            "event": "EMAIL_DELIVERY_CONFIRMED",
+            "query_id": query_id,
+            "message_id": proof.get("message_id"),
+            "sha256": proof.get("sha256_hash")
+        }
+        requests.post(f"{API_URL}/api/n8n/log", json=final_log)
+    else:
+        time.sleep(0.5)
     print("\n✔ [n8n Step 7 - Ledger Updated] Final delivery confirmation archived.")
     print("=" * 70)
     return True

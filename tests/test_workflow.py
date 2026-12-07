@@ -12,6 +12,8 @@ def test_workflow_unambiguous_resolution():
     assert state["requires_staff_approval"] is False
     assert state["has_conflict"] is False
     assert len(state["citations"]) > 0
+    assert state["reviewer_verdict"].get("crewai_executed") is True
+    assert len(state["enquiry_notes"]) > 0
     assert "LIB/MAN/2024/04" in state["final_response"] or "library" in state["final_response"].lower()
 
 def test_workflow_conflicting_circular_escalation():

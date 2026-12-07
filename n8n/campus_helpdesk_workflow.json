@@ -18,7 +18,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "http://127.0.0.1:8000/api/n8n/trigger",
+        "url": "http://127.0.0.1:8000/api/n8n/trigger?defer_email=true",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.body ?? $json) }}",
@@ -95,7 +95,7 @@
     {
       "parameters": {
         "method": "POST",
-        "url": "=http://127.0.0.1:8000/api/enquiries/{{ $('Trigger Helpdesk Workflow').item.json.state.query_id }}/approve",
+        "url": "=http://127.0.0.1:8000/api/enquiries/{{ $('Trigger Helpdesk Workflow').item.json.state.query_id }}/approve?defer_email=true",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{ JSON.stringify($json.body ?? $json) }}",
@@ -109,6 +109,27 @@
     },
     {
       "parameters": {
+        "fromEmail": "helpdesk@campus.edu",
+        "toEmail": "={{ $json.student_email ?? $('Trigger Helpdesk Workflow').item.json.state.student_email }}",
+        "subject": "={{ $json.email_subject ?? $('Trigger Helpdesk Workflow').item.json.email_subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.final_response ?? $('Trigger Helpdesk Workflow').item.json.state.final_response }}",
+        "options": {}
+      },
+      "id": "6a6a6a6a-6a6a-6a6a-6a6a-6a6a6a6a6a6a",
+      "name": "Send Email via SMTP",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1560, 300],
+      "credentials": {
+        "smtp": {
+          "id": "campus-test-smtp",
+          "name": "Campus Test SMTP (127.0.0.1:1025)"
+        }
+      }
+    },
+    {
+      "parameters": {
         "method": "GET",
         "url": "=http://127.0.0.1:8000/api/inbox/verify/{{ $('Trigger Helpdesk Workflow').item.json.state.query_id }}",
         "options": {}
@@ -117,7 +138,38 @@
       "name": "Verify Inbox Physical Receipt",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1560, 300]
+      "position": [1780, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "receipt-verified-check",
+              "leftValue": "={{ $json.verified }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "7b7b7b7b-7b7b-7b7b-7b7b-7b7b7b7b7b7b",
+      "name": "Confirm Receipt Verified",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [2000, 300]
     },
     {
       "parameters": {
@@ -132,7 +184,22 @@
       "name": "Log Final Verified Delivery",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [1780, 300]
+      "position": [2220, 220]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://127.0.0.1:8000/api/n8n/log",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ event: 'EMAIL_DELIVERY_VERIFICATION_FAILED', query_id: $('Trigger Helpdesk Workflow').item.json.state.query_id, verified_receipt: false, detail: $json.body_snippet || 'Email not found in physical test inbox' }) }}",
+        "options": {}
+      },
+      "id": "99999999-9999-9999-9999-999999999999",
+      "name": "Log Verification Failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2220, 400]
     }
   ],
   "connections": {
@@ -180,7 +247,7 @@
         ],
         [
           {
-            "node": "Verify Inbox Physical Receipt",
+            "node": "Send Email via SMTP",
             "type": "main",
             "index": 0
           }
@@ -202,6 +269,17 @@
       "main": [
         [
           {
+            "node": "Send Email via SMTP",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email via SMTP": {
+      "main": [
+        [
+          {
             "node": "Verify Inbox Physical Receipt",
             "type": "main",
             "index": 0
@@ -213,7 +291,25 @@
       "main": [
         [
           {
+            "node": "Confirm Receipt Verified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirm Receipt Verified": {
+      "main": [
+        [
+          {
             "node": "Log Final Verified Delivery",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Verification Failure",
             "type": "main",
             "index": 0
           }

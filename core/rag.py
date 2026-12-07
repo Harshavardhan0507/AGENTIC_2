@@ -134,13 +134,29 @@ class CampusRAGEngine:
     def classify_intent(self, query: str) -> str:
         """Classify student query category (attendance, examinations, fees, library)."""
         q = query.lower()
-        if any(w in q for w in ["library", "book", "borrow", "loan", "opac", "journal", "overdue"]):
+        if any(w in q for w in [
+            "library", "book", "borrow", "loan", "opac", "journal", "overdue",
+            "renew", "reservation", "mutilat", "lost", "damage", "noc",
+            "no objection", "openathens", "vpn", "e-resource", "digital", "thesis",
+            "circulation desk", "scraping"
+        ]):
             return "library"
-        elif any(w in q for w in ["exam", "hall ticket", "supplementary", "re-evaluation", "scrutiny", "malpractice", "arrear"]):
+        elif any(w in q for w in [
+            "exam", "hall ticket", "supplementary", "re-evaluation", "reevaluation",
+            "scrutiny", "malpractice", "arrear", "answer script", "answer booklet",
+            "photocopy", "calculator", "smart watch", "rustication", "impersonation"
+        ]):
             return "examinations"
-        elif any(w in q for w in ["attendance", "present", "absent", "condonation", "shortage", "debar", "medical leave", "75%"]):
+        elif any(w in q for w in [
+            "attendance", "present", "absent", "condonation", "shortage", "debar",
+            "detention", "medical leave", "on-duty", "cmo", "75%", "65%", "70%"
+        ]):
             return "attendance"
-        elif any(w in q for w in ["fee", "tuition", "fine", "late", "payment", "installment", "refund", "surcharge"]):
+        elif any(w in q for w in [
+            "fee", "tuition", "fine", "late", "payment", "installment", "refund",
+            "surcharge", "caution deposit", "security deposit", "withdraw",
+            "orientation", "waiver", "de-registration", "portal"
+        ]):
             return "fees"
         return "general"
 
@@ -151,7 +167,14 @@ class CampusRAGEngine:
         """
         category = category_filter or self.classify_intent(query)
         q_lower = query.lower()
-        terms = [t.strip(",.?!\"'") for t in q_lower.split() if len(t) > 2]
+        stopwords = {
+            "what", "when", "where", "which", "who", "whom", "whose", "why", "how",
+            "are", "the", "for", "can", "will", "with", "from", "that", "this",
+            "does", "have", "has", "had", "about", "into", "your", "you", "and",
+            "per", "get", "there", "their", "they", "any", "much", "many", "take"
+        }
+        raw_terms = re.findall(r"[a-z0-9%-]+", q_lower)
+        terms = [t for t in raw_terms if len(t) > 2 and t not in stopwords]
 
         # ChromaDB Query
         where_filter = {"category": category} if category != "general" else None
@@ -169,7 +192,6 @@ class CampusRAGEngine:
         # Keyword & Circular Matching Scoring
         scored_chunks = []
         for chunk in self.in_memory_chunks:
-            # Category match bonus
             score = 0.0
             if category != "general" and chunk.category == category:
                 score += 5.0
@@ -181,22 +203,31 @@ class CampusRAGEngine:
                 rank = chroma_ids.index(chunk.chunk_id)
                 score += max(0.0, 10.0 - rank * 1.5)
 
-            # Keyword matching
+            # Prefer substantive policy sections over document metadata headers
+            if chunk.section == "Preamble & Metadata":
+                score -= 4.0
+
+            # Keyword & stem matching
             c_text_lower = chunk.text.lower()
+            c_sec_lower = chunk.section.lower()
+            c_ref_lower = chunk.doc_ref.lower()
             for term in terms:
+                stem = term[:4] if len(term) >= 5 else term
                 if term in c_text_lower:
-                    score += 2.0
-                if term in chunk.doc_ref.lower():
-                    score += 4.0
-                if term in chunk.section.lower():
                     score += 3.0
+                elif len(stem) >= 4 and stem in c_text_lower:
+                    score += 1.5
+                if term in c_ref_lower:
+                    score += 4.0
+                if term in c_sec_lower or (len(stem) >= 4 and stem in c_sec_lower):
+                    score += 4.5
 
             # Special circular bonus (e.g. 2025 circulars when asked about revisions or conflicts)
-            if "2025" in q_lower and "2025" in chunk.doc_ref:
+            if "2025" in q_lower and "2025" in c_ref_lower:
                 score += 5.0
-            if "condon" in q_lower and "condon" in chunk.section.lower():
+            if "condon" in q_lower and "condon" in c_sec_lower:
                 score += 6.0
-            if "late" in q_lower and ("waiver" in chunk.text.lower() or "late" in chunk.section.lower()):
+            if "late" in q_lower and ("waiver" in c_text_lower or "late" in c_sec_lower):
                 score += 6.0
 
             scored_chunks.append((score, chunk))

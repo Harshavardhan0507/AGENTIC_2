@@ -74,9 +74,13 @@ The n8n workflow coordinates external enquiry ingestion, triggers the LangGraph 
    ```
    Open your browser to [http://localhost:5678](http://localhost:5678).
 
-3. **Import Workflow**:
-   - In n8n, go to **Workflows** -> **Import from File**.
-   - Select `n8n/campus_helpdesk_workflow.json`.
+3. **Import Workflow & Configure SMTP Credential**:
+   - In n8n, go to **Workflows** -> **Import from File** and select `n8n/campus_helpdesk_workflow.json`.
+   - Open the **Send Email via SMTP** node and attach an **SMTP** credential pointing to the local test inbox server:
+     - **Host**: `127.0.0.1`
+     - **Port**: `1025`
+     - **SSL/TLS**: Off (Leave username/password blank)
+   - Activate (Publish) the workflow.
 
 4. **Webhook Endpoints Configured**:
    - Enquiry Ingestion: `POST http://localhost:5678/webhook/helpdesk-enquiry`

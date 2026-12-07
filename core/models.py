@@ -58,6 +58,7 @@ class ReviewerAuditVerdict(BaseModel):
     requires_staff_approval: bool = False
     escalation_reason: Optional[str] = None
     audit_notes: str = ""
+    crewai_executed: bool = True
 
 class StudentEnquiry(BaseModel):
     query_id: str = Field(default_factory=lambda: f"ENQ-{uuid.uuid4().hex[:6].upper()}")

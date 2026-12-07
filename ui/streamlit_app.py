@@ -16,13 +16,118 @@ if str(PROJECT_ROOT) not in sys.path:
 import streamlit as st
 from core.config import (
     FASTAPI_HOST, FASTAPI_PORT, A2A_HOST, A2A_PORT, SMTP_HOST, SMTP_PORT,
-    DOCS_DIR, CHROMA_PERSIST_DIR
+    DOCS_DIR, CHROMA_PERSIST_DIR, LOGS_DIR
 )
 from core.workflow import execute_enquiry_workflow, apply_staff_approval
 from a2a.a2a_client import a2a_client
 from core.test_smtp_server import get_inbox_messages, start_smtp_server
 from core.receipt_verifier import dispatch_email_via_smtp, verify_email_receipt
 from core.llm_provider import llm_provider
+
+API_BASE_URL = f"http://{FASTAPI_HOST}:{FASTAPI_PORT}"
+
+
+def _submit_enquiry_via_backend(question: str, student_name: str, student_id: str, student_email: str) -> dict:
+    """
+    Submit an enquiry through FastAPI (/api/enquiries/submit), which triggers the live n8n webhook.
+    Falls back to local workflow execution only if the FastAPI server is offline.
+    """
+    payload = {
+        "question": question,
+        "student_name": student_name,
+        "student_id": student_id,
+        "student_email": student_email,
+    }
+    try:
+        resp = requests.post(f"{API_BASE_URL}/api/enquiries/submit", json=payload, timeout=30)
+        if resp.status_code == 200:
+            summary = resp.json()
+            q_id = summary["query_id"]
+            full_resp = requests.get(f"{API_BASE_URL}/api/enquiries/{q_id}", timeout=10)
+            if full_resp.status_code == 200:
+                state = full_resp.json()
+                state["n8n_triggered"] = summary.get("n8n_triggered", False)
+                if summary.get("delivery_proof") is not None:
+                    state["delivery_proof"] = summary["delivery_proof"]
+                return state
+    except requests.RequestException:
+        pass
+
+    state = execute_enquiry_workflow(
+        question=question,
+        student_name=student_name,
+        student_id=student_id,
+        student_email=student_email,
+    )
+    state["n8n_triggered"] = False
+    if not state.get("requires_staff_approval"):
+        send_res = dispatch_email_via_smtp(
+            recipient=student_email,
+            subject=f"Apex Helpdesk Resolution: [{state['query_id']}] {state['category'].capitalize()} Inquiry",
+            body=state["final_response"],
+        )
+        if send_res.get("sent"):
+            proof = verify_email_receipt(student_email, query_id=state["query_id"])
+            state["delivery_proof"] = proof.model_dump()
+    return state
+
+
+def _sync_pending_from_backend() -> None:
+    """Pull any AWAITING_STAFF_APPROVAL enquiries from FastAPI (including n8n/API submissions)."""
+    try:
+        resp = requests.get(f"{API_BASE_URL}/api/enquiries", params={"status": "AWAITING_STAFF_APPROVAL"}, timeout=5)
+        if resp.status_code == 200:
+            for item in resp.json():
+                q_id = item.get("query_id")
+                if q_id:
+                    st.session_state.enquiries[q_id] = item
+    except requests.RequestException:
+        pass
+
+
+def _approve_enquiry_via_backend(enq: dict, staff_name: str, staff_decision: str) -> dict:
+    """
+    Approve an escalated enquiry via FastAPI (/api/enquiries/{query_id}/approve),
+    which resumes any paused n8n Wait node before completing email delivery.
+    """
+    q_id = enq["query_id"]
+    payload = {
+        "query_id": q_id,
+        "approved": True,
+        "staff_officer_name": staff_name,
+        "staff_decision_notes": staff_decision,
+    }
+    try:
+        resp = requests.post(f"{API_BASE_URL}/api/enquiries/{q_id}/approve", json=payload, timeout=30)
+        if resp.status_code == 200:
+            result = resp.json()
+            full_resp = requests.get(f"{API_BASE_URL}/api/enquiries/{q_id}", timeout=10)
+            if full_resp.status_code == 200:
+                updated_state = full_resp.json()
+            else:
+                updated_state = dict(enq)
+                updated_state["workflow_status"] = result.get("workflow_status", "APPROVED_BY_STAFF")
+                updated_state["final_response"] = result.get("final_response", enq.get("final_response", ""))
+                updated_state["audit_trail"] = result.get("audit_trail", enq.get("audit_trail", []))
+            updated_state["delivery_proof"] = result.get("delivery_proof")
+            updated_state["n8n_resumed"] = result.get("n8n_resumed", False)
+            return updated_state
+    except requests.RequestException:
+        pass
+
+    updated_state = apply_staff_approval(
+        state=enq,
+        staff_officer_name=staff_name,
+        staff_decision_notes=staff_decision,
+    )
+    dispatch_email_via_smtp(
+        recipient=enq["student_email"],
+        subject=f"Apex Helpdesk Resolution (Staff Approved): [{q_id}]",
+        body=updated_state["final_response"],
+    )
+    proof = verify_email_receipt(enq["student_email"], query_id=q_id)
+    updated_state["delivery_proof"] = proof.model_dump()
+    return updated_state
 
 st.set_page_config(
     page_title="Apex University Campus Helpdesk",
@@ -104,6 +209,8 @@ if "enquiries" not in st.session_state:
     st.session_state.enquiries = {}
 if "selected_query_id" not in st.session_state:
     st.session_state.selected_query_id = None
+if "student_question_input" not in st.session_state:
+    st.session_state.student_question_input = "What is the borrowing duration and quota for undergraduate students in the library?"
 
 # --- TAB 1: STUDENT ENQUIRY ---
 with tabs[0]:
@@ -111,48 +218,39 @@ with tabs[0]:
     
     st.markdown("**Quick Preset Scenarios:**")
     preset_cols = st.columns(4)
-    preset_chosen = None
     
     if preset_cols[0].button("📖 Library Borrowing (Standard)"):
-        preset_chosen = ("What is the borrowing duration and quota for undergraduate students in the library?", "library")
+        st.session_state.student_question_input = "What is the borrowing duration and quota for undergraduate students in the library?"
+        st.rerun()
     if preset_cols[1].button("⚠️ Attendance Conflict (Escalate)"):
-        preset_chosen = ("Can I get condonation for 68% attendance on medical grounds and what is the fee?", "attendance")
+        st.session_state.student_question_input = "Can I get condonation for 68% attendance on medical grounds and what is the fee?"
+        st.rerun()
     if preset_cols[2].button("⚠️ Fee Late Waiver Conflict (Escalate)"):
-        preset_chosen = ("Do I have to pay a late fee for my Spring semester fee submitted on January 22, 2025?", "fees")
+        st.session_state.student_question_input = "Do I have to pay a late fee for my Spring semester fee submitted on January 22, 2025?"
+        st.rerun()
     if preset_cols[3].button("❓ Mid-Semester Refund (Missing Evidence)"):
-        preset_chosen = ("Can I receive a tuition fee refund if I withdraw voluntarily mid-semester in semester 5?", "fees")
+        st.session_state.student_question_input = "Can I receive a tuition fee refund if I withdraw voluntarily mid-semester in semester 5?"
+        st.rerun()
 
     col_form1, col_form2 = st.columns([2, 1])
     with col_form1:
-        default_q = preset_chosen[0] if preset_chosen else "What is the borrowing duration and quota for undergraduate students in the library?"
-        user_query = st.text_area("Student Question:", value=default_q, height=100)
+        user_query = st.text_area("Student Question:", key="student_question_input", height=100)
     with col_form2:
         s_name = st.text_input("Student Name:", value="Elena Gilbert")
         s_id = st.text_input("Student ID:", value="STU-2025-4421")
         s_email = st.text_input("Student Email:", value="elena.gilbert@test.campus.edu")
 
     if st.button("🚀 Process Enquiry with Multi-Agent System", type="primary", use_container_width=True):
-        with st.spinner("Executing CrewAI Agents, LangGraph Routing & A2A Specialist Consultation..."):
-            state = execute_enquiry_workflow(
+        with st.spinner("Executing via n8n Workflow, CrewAI Agents, LangGraph & A2A Specialist..."):
+            state = _submit_enquiry_via_backend(
                 question=user_query,
                 student_name=s_name,
                 student_id=s_id,
-                student_email=s_email
+                student_email=s_email,
             )
             q_id = state["query_id"]
             st.session_state.enquiries[q_id] = state
             st.session_state.selected_query_id = q_id
-
-            # Auto-dispatch email if no staff approval required
-            if not state.get("requires_staff_approval"):
-                send_res = dispatch_email_via_smtp(
-                    recipient=s_email,
-                    subject=f"Apex Helpdesk Resolution: [{q_id}] {state['category'].capitalize()} Inquiry",
-                    body=state["final_response"]
-                )
-                if send_res.get("sent"):
-                    proof = verify_email_receipt(s_email, query_id=q_id)
-                    st.session_state.enquiries[q_id]["delivery_proof"] = proof.model_dump()
 
     # Display Active Enquiry Result
     active_id = st.session_state.selected_query_id
@@ -162,7 +260,8 @@ with tabs[0]:
         st.markdown(f"### 📋 Processing Results for Query: `{enq['query_id']}`")
         
         status_color = "badge-ok" if enq["workflow_status"] in ["RESOLVED", "APPROVED_BY_STAFF"] else "badge-warn"
-        st.markdown(f"**Category:** `{enq['category'].upper()}` | **Workflow Status:** <span class='{status_color}'>{enq['workflow_status']}</span>", unsafe_allow_html=True)
+        n8n_badge = " | **n8n Execution:** `Triggered`" if enq.get("n8n_triggered") else ""
+        st.markdown(f"**Category:** `{enq['category'].upper()}` | **Workflow Status:** <span class='{status_color}'>{enq['workflow_status']}</span>{n8n_badge}", unsafe_allow_html=True)
 
         if enq.get("has_conflict"):
             st.warning("⚠️ **CONFLICTING CIRCULARS DETECTED BY SPECIALIST**: This inquiry involves overlapping or contradictory university circulars. The system has automatically escalated this case to human staff for adjudication.")
@@ -176,8 +275,18 @@ with tabs[0]:
             st.error("❓ **MISSING POLICY EVIDENCE**: Current circulars do not address this specific scenario. Escalated to Staff Committee.")
             st.info(enq.get("missing_evidence_details"))
 
-        st.markdown("#### Official Formulated Response")
-        st.info(enq.get("final_response"))
+        direct_answer = enq.get("a2a_specialist_result", {}).get("policy_analysis")
+        display_answer = (
+            enq.get("final_response")
+            if enq.get("workflow_status") == "APPROVED_BY_STAFF" or not direct_answer
+            else direct_answer
+        )
+        st.markdown("#### Answer")
+        st.info(display_answer)
+
+        if enq.get("final_response") and enq.get("final_response") != display_answer:
+            with st.expander("📧 View Full Email / Escalation Notice"):
+                st.text(enq.get("final_response"))
 
         st.markdown("#### Citations & Regulatory References")
         for cit in enq.get("citations", []):
@@ -244,6 +353,7 @@ with tabs[2]:
     st.subheader("⚖️ Staff Approval Portal (Human-in-the-Loop)")
     st.caption("Adjudicate conflicting circulars, exceptional circumstances, and missing policy evidence.")
 
+    _sync_pending_from_backend()
     pending_enquiries = [e for e in st.session_state.enquiries.values() if e.get("workflow_status") == "AWAITING_STAFF_APPROVAL"]
     
     if not pending_enquiries:
@@ -276,24 +386,9 @@ with tabs[2]:
                     staff_decision = st.text_area("Staff Ruling / Resolution:", value=default_decision, key=f"sdec_{p['query_id']}")
 
                 if st.button(f"✅ Approve & Dispatch Verified Email for {p['query_id']}", key=f"btn_appr_{p['query_id']}", type="primary"):
-                    with st.spinner("Applying staff determination and dispatching email via SMTP..."):
-                        updated_state = apply_staff_approval(
-                            state=p,
-                            staff_officer_name=staff_name,
-                            staff_decision_notes=staff_decision
-                        )
+                    with st.spinner("Applying staff determination (and resuming n8n if paused) and dispatching email via SMTP..."):
+                        updated_state = _approve_enquiry_via_backend(p, staff_name, staff_decision)
                         st.session_state.enquiries[p['query_id']] = updated_state
-                        
-                        # Dispatch email over SMTP
-                        send_res = dispatch_email_via_smtp(
-                            recipient=p["student_email"],
-                            subject=f"Apex Helpdesk Resolution (Staff Approved): [{p['query_id']}]",
-                            body=updated_state["final_response"]
-                        )
-                        
-                        # Verify physical receipt
-                        proof = verify_email_receipt(p["student_email"], query_id=p["query_id"])
-                        st.session_state.enquiries[p['query_id']]["delivery_proof"] = proof.model_dump()
                         st.success(f"Case {p['query_id']} approved! Real email dispatched and receipt verified in test inbox.")
                         st.rerun()
 
@@ -359,7 +454,7 @@ with tabs[5]:
 
     st.markdown("#### Test n8n Automation Script")
     if st.button("▶ Run Full n8n End-to-End Simulation"):
-        with st.spinner("Running n8n simulator..."):
+        with st.spinner("Running n8n workflow end-to-end..."):
             from n8n.simulate_n8n_flow import simulate_flow
             st.info("Running Case A (Unambiguous)...")
             res_a = simulate_flow("What is the borrowing duration and quota for undergraduate students in the library?")
@@ -368,3 +463,15 @@ with tabs[5]:
             if res_a and res_b:
                 st.success("🎉 Both n8n flows executed successfully with full delivery verification!")
                 st.rerun()
+
+    st.markdown("#### Live n8n Audit Ledger (`logs/n8n_outcomes.jsonl`)")
+    if st.button("🔄 Refresh Audit Logs"):
+        st.rerun()
+    log_path = LOGS_DIR / "n8n_outcomes.jsonl"
+    if log_path.exists():
+        log_lines = [line.strip() for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        st.caption(f"Showing latest {min(15, len(log_lines))} of {len(log_lines)} logged events:")
+        recent_entries = [json.loads(line) for line in reversed(log_lines[-15:])]
+        st.json(recent_entries)
+    else:
+        st.info("No audit log entries found yet.")

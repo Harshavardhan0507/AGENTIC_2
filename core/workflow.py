@@ -8,7 +8,7 @@ from langgraph.graph import StateGraph, END, START
 from core.rag import rag_engine
 from core.models import DocumentChunk, ReviewerAuditVerdict
 from a2a.a2a_client import a2a_client
-from agents.crew_tasks import audit_response_grounding
+from agents.crew_tasks import audit_response_grounding, run_enquiry_intake_crew
 
 class CampusHelpdeskState(TypedDict):
     query_id: str
@@ -60,15 +60,22 @@ def enquiry_node(state: CampusHelpdeskState) -> Dict[str, Any]:
         for c in retrieval_res.chunks
     ]
 
+    # Execute CrewAI Enquiry Agent intake brief for downstream collaboration
+    enquiry_notes = run_enquiry_intake_crew(
+        question=question,
+        category=category,
+        retrieved_chunks=chunk_dicts,
+    )
+
     log_entry = (
-        f"[{datetime.now().strftime('%H:%M:%S')}] [Enquiry Agent]: "
+        f"[{datetime.now().strftime('%H:%M:%S')}] [CrewAI Enquiry Agent]: "
         f"Classified category as '{category}'. Retrieved {len(chunk_dicts)} regulatory clauses via RAG."
     )
 
     return {
         "category": category,
         "retrieved_chunks": chunk_dicts,
-        "enquiry_notes": f"Enquiry categorized as '{category}'. {len(chunk_dicts)} passages loaded.",
+        "enquiry_notes": enquiry_notes,
         "workflow_status": "ANALYZING",
         "audit_trail": state.get("audit_trail", []) + [log_entry]
     }
@@ -138,13 +145,14 @@ def reviewer_node(state: CampusHelpdeskState) -> Dict[str, Any]:
         retrieved_chunks=chunks,
         has_conflict=state["has_conflict"],
         missing_evidence=state["missing_evidence"],
-        citations=state["citations"]
+        citations=state["citations"],
+        enquiry_notes=state.get("enquiry_notes", ""),
     )
 
     log_entry = (
-        f"[{datetime.now().strftime('%H:%M:%S')}] [Response Reviewer]: "
-        f"Audit Grounding Score: {verdict.grounding_score}. Citations Verified: {verdict.citations_verified}. "
-        f"Staff Approval Required: {verdict.requires_staff_approval}."
+        f"[{datetime.now().strftime('%H:%M:%S')}] [CrewAI Response Reviewer]: "
+        f"CrewAI Executed: {verdict.crewai_executed}. Audit Grounding Score: {verdict.grounding_score}. "
+        f"Citations Verified: {verdict.citations_verified}. Staff Approval Required: {verdict.requires_staff_approval}."
     )
 
     return {
